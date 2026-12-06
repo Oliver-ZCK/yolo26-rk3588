@@ -214,10 +214,12 @@ int main(int argc, char** argv) {
   double seconds = 0.0;
   std::string save_frame;
   bool no_drop = false;
+  double fps_req = 0;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--int8")) int8 = true;
     else if (!std::strcmp(argv[i], "--no-display")) display = false;
     else if (!std::strcmp(argv[i], "--no-drop")) no_drop = true;
+    else if (!std::strcmp(argv[i], "--fps") && i + 1 < argc) fps_req = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--save-frame") && i + 1 < argc) save_frame = argv[++i];
     else cam = argv[i];
@@ -276,6 +278,10 @@ int main(int argc, char** argv) {
   }
   cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
   cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+  if (fps_req > 0) {
+    cap.set(cv::CAP_PROP_FPS, fps_req);
+    std::printf("  请求采集 %g FPS，实际生效 %g FPS\n", fps_req, cap.get(cv::CAP_PROP_FPS));
+  }
 
   if (display) {
     cv::namedWindow("yolo26", cv::WINDOW_NORMAL);
