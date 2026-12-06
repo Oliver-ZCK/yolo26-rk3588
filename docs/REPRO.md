@@ -57,6 +57,7 @@ python3 src/eval_map.py --stage int8 --from-board outputs/board_int8_full.json
 rsync -a --files-from=outputs/full_images.txt ~/datasets/coco/images/val2017/ $BOARD:/home/zck/yolo26/eval_full/images/
 # 板上：./yolo26 <model.rknn> x --dir ~/yolo26/eval_full/images --eval-out ~/yolo26/eval_full/<tag>.json
 #   conf=0.001 可用 --eval-conf 覆盖；FP16 模型与 INT8 模型共用同一命令
+#   评估前先定频+绑核（board/deploy.sh --performance 同款操作；动态调频下 NPU 慢约 40%，数字不可复现）
 ```
 
 板端（需 RK3588 与 PC 同网；目标地址用环境变量 `BOARD` / `REMOTE` 覆盖，PC 侧解释器用 `PY` 覆盖；摄像头设备走符号链接 `/dev/video-camera0`——裸节点只出全黑帧且节点号随内核漂移；交叉编译用正点原子 buildroot SDK，`build.sh` 默认路径可用 `SDK` 环境变量覆盖）：

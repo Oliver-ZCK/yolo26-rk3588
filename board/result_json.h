@@ -26,6 +26,7 @@ struct ResultJson {
   std::string precision;
   std::string runtime_api;
   std::string npu_driver;
+  std::string core_mask;  // NPU 核配置（--core-mask），空 = runtime 缺省 auto
   std::string input_desc;
   std::string output_desc;
 
@@ -59,6 +60,7 @@ inline void WriteResultJson(const std::string& path, const ResultJson& r) {
   env.push_back("\"precision\": \"" + r.precision + "\"");
   env.push_back("\"runtime_api\": \"" + r.runtime_api + "\"");
   env.push_back("\"npu_driver\": \"" + r.npu_driver + "\"");
+  if (!r.core_mask.empty()) env.push_back("\"core_mask\": \"" + r.core_mask + "\"");
   env.push_back("\"input\": \"" + r.input_desc + "\"");
   env.push_back("\"output\": \"" + r.output_desc + "\"");
   char buf[128];

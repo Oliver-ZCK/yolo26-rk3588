@@ -45,6 +45,17 @@ using board::ZeroCopyInput;
 
 constexpr const char* kRule = "--------------------------------------------------------------";
 
+// --core-mask 的值 -> rknn 枚举。官方枚举只有 0/1/2/0_1/0_1_2，不硬造位或。
+bool ParseCoreMask(const std::string& s, rknn_core_mask* out) {
+  if (s == "auto") { *out = RKNN_NPU_CORE_AUTO; return true; }
+  if (s == "0")    { *out = RKNN_NPU_CORE_0; return true; }
+  if (s == "1")    { *out = RKNN_NPU_CORE_1; return true; }
+  if (s == "2")    { *out = RKNN_NPU_CORE_2; return true; }
+  if (s == "01")   { *out = RKNN_NPU_CORE_0_1; return true; }
+  if (s == "012")  { *out = RKNN_NPU_CORE_0_1_2; return true; }
+  return false;
+}
+
 double Ms(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
   return std::chrono::duration<double, std::milli>(b - a).count();
 }
@@ -242,6 +253,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "用法: %s <model.rknn> <image.jpg> [--int8] [--bench N] [--detail] [--out path]\n"
                  "            [--zero-copy] [--input-fp16] [--input-u8] [--keep-output]\n"
+                 "            [--core-mask auto|0|1|2|01|012]   # RK3588 三核 NPU，缺省 auto 单核\n"
                  "      %s <model.rknn> --dir <image_dir> --eval-out board_eval.json "
                  "[--eval-conf 0.001]   # mAP 批量评估\n",
                  argv[0], argv[0]);
@@ -252,6 +264,7 @@ int main(int argc, char** argv) {
   std::string out_path = "board_out.json";
   std::string eval_dir, eval_out = "board_eval.json";
   std::string dump_raw;
+  std::string core_mask_arg;
   float eval_conf = 0.001f;
   bool int8 = false, detail = false, keep_output = false;
   int bench_loops = 0;
@@ -263,6 +276,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--input-fp16")) fp16_input = true;
     else if (!std::strcmp(argv[i], "--input-u8")) force_u8 = true;
     else if (!std::strcmp(argv[i], "--zero-copy")) zero_copy = true;
+    else if (!std::strcmp(argv[i], "--core-mask") && i + 1 < argc) core_mask_arg = argv[++i];
     else if (!std::strcmp(argv[i], "--dir") && i + 1 < argc) eval_dir = argv[++i];
     else if (!std::strcmp(argv[i], "--eval-out") && i + 1 < argc) eval_out = argv[++i];
     else if (!std::strcmp(argv[i], "--eval-conf") && i + 1 < argc)
@@ -341,6 +355,18 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // 核配置须在零拷贝内存分配之前设定。
+  std::string core_mask_desc = "auto（未显式指定）";
+  if (!core_mask_arg.empty()) {
+    rknn_core_mask mask;
+    if (!ParseCoreMask(core_mask_arg, &mask)) {
+      std::fprintf(stderr, "--core-mask 只认 auto/0/1/2/01/012，收到 %s\n", core_mask_arg.c_str());
+      return 1;
+    }
+    Check(rknn_set_core_mask(ctx, mask), "rknn_set_core_mask");
+    core_mask_desc = core_mask_arg;
+  }
+
   char input_desc[128], output_desc[128];
   std::snprintf(input_desc, sizeof(input_desc), "[1,%d,%d,3] %s", H, W,
                 feed_fp16 ? "NHWC FLOAT16" : "NHWC UINT8");
@@ -352,6 +378,7 @@ int main(int argc, char** argv) {
               model.size() / 1e6);
   std::printf("%s\n", kRule);
   std::printf("  runtime API %s\n  NPU driver  %s\n", ver.api_version, ver.drv_version);
+  std::printf("  NPU 核      %s\n", core_mask_desc.c_str());
   DumpTensorAttr("输入（逻辑）", in_attr);
   if (has_in_native) DumpTensorAttr("输入（native）", in_native);
   DumpTensorAttr("输出（逻辑）", out_attr);
@@ -507,6 +534,7 @@ int main(int argc, char** argv) {
   result.precision = quant_out ? "int8" : "fp16";
   result.runtime_api = ver.api_version;
   result.npu_driver = ver.drv_version;
+  result.core_mask = core_mask_desc;
   result.input_desc = input_desc;
   result.output_desc = output_desc;
   result.loops = perf.loops;
