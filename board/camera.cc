@@ -14,21 +14,26 @@
 // 前者的 resize 尺寸会对齐到 4/2 的倍数，与 ultralytics 不一致；
 // 后者的输出布局是 YOLOv5/v8 老式三路，和本项目的 one2many 单输出不兼容。
 //
-// 速度基准：分段统计预处理 / 推理 / 后处理 / 显示的耗时，
-// 给出"处理帧率"（系统能力）和"实时帧率"（含丢帧后的实际节奏）。
-// 精度基准：--save-frame 把喂给模型的那一帧原图存成 PNG，
-// PC 侧拿这张图跑 PyTorch 基准，与板端结果逐框比对。
+// 四段流水线：采集 -> 预处理 -> NPU 推理 -> 后处理/显示，段间走有界队列，
+// 队列满丢最老帧（延迟优先：流水线里永远处理最新画面）。rknn API 只在
+// 推理线程调用。吞吐 = 最慢段；单帧延迟 ≈ 各段之和。
 //
 // 用法: camera <model.rknn> [cam_index] [--int8] [--no-display] [--seconds N]
 //                      [--save-frame out.png] [--no-drop]
 
 #include <rknn_api.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
@@ -51,6 +56,132 @@ constexpr const char* kRule = "-------------------------------------------------
 
 double Ms(Clock::time_point a, Clock::time_point b) {
   return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// 有界队列：满了丢最老的。Close 后 Pop 把余帧吐完再返回 false。
+template <typename T>
+class Channel {
+ public:
+  explicit Channel(size_t cap) : cap_(cap) {}
+
+  void Push(T v) {
+    bool dropped = false;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      if (q_.size() >= cap_) {
+        q_.pop_front();
+        dropped = true;
+      }
+      q_.push_back(std::move(v));
+    }
+    if (dropped) dropped_cnt_.fetch_add(1, std::memory_order_relaxed);
+    cv_.notify_one();
+  }
+
+  bool Pop(T& v) {
+    std::unique_lock<std::mutex> lk(m_);
+    cv_.wait(lk, [&] { return !q_.empty() || closed_; });
+    if (q_.empty()) return false;
+    v = std::move(q_.front());
+    q_.pop_front();
+    return true;
+  }
+
+  void Close() {
+    std::lock_guard<std::mutex> lk(m_);
+    closed_ = true;
+    cv_.notify_all();
+  }
+
+  size_t dropped() const { return dropped_cnt_.load(std::memory_order_relaxed); }
+
+ private:
+  size_t cap_;
+  std::deque<T> q_;
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool closed_ = false;
+  std::atomic<size_t> dropped_cnt_{0};
+};
+
+struct BlobFrame {
+  cv::Mat blob;  // 模型输入：uint8 RGB 或 FP16（逐帧独立分配，线程间无写竞争）
+  board::LetterboxInfo info;
+  cv::Mat img;  // 原帧（画框、存基准帧用）
+};
+
+struct InferFrame {
+  cv::Mat f32;  // 反量化后的 float 输出 [4+nc, na]
+  board::LetterboxInfo info;
+  cv::Mat img;
+};
+
+// 各段耗时由所属线程各自累计，结束汇总打印
+struct StageStats {
+  std::mutex m;
+  double pre = 0, infer = 0, post = 0, show = 0;
+  int pre_n = 0, infer_n = 0;
+  double npu = 0;
+};
+
+void CaptureLoop(cv::VideoCapture& cap, Channel<cv::Mat>& ch, std::atomic<bool>& stop) {
+  cv::Mat frame;
+  while (!stop.load(std::memory_order_relaxed)) {
+    cap >> frame;
+    if (frame.empty()) break;
+    cv::rotate(frame, frame, cv::ROTATE_90_COUNTERCLOCKWISE);
+    ch.Push(std::move(frame));
+  }
+  ch.Close();
+}
+
+void PreprocessLoop(const board::Feed feed, Channel<cv::Mat>& in, Channel<BlobFrame>& out,
+                    StageStats& stats) {
+  cv::Mat raw;
+  while (in.Pop(raw)) {
+    const auto t0 = Clock::now();
+    cv::Mat canvas, rgb;
+    const board::LetterboxInfo info = board::Letterbox(raw, canvas);
+    cv::cvtColor(canvas, rgb, cv::COLOR_BGR2RGB);  // RKNN 输入按 RGB 排布
+    cv::Mat blob = feed == board::Feed::Fp16 ? board::ToFp16(rgb) : rgb;
+    const auto t1 = Clock::now();
+    out.Push({std::move(blob), info, std::move(raw)});
+    std::lock_guard<std::mutex> lk(stats.m);
+    stats.pre += Ms(t0, t1);
+    ++stats.pre_n;
+  }
+  out.Close();
+}
+
+void InferLoop(board::InputSink& sink, rknn_context ctx, const rknn_tensor_attr& out_attr, int na,
+               int nc, Channel<BlobFrame>& in, Channel<InferFrame>& out, StageStats& stats) {
+  BlobFrame f;
+  while (in.Pop(f)) {
+    const auto t0 = Clock::now();
+    sink.Submit(f.blob);
+    board::Check(rknn_run(ctx, nullptr), "rknn_run");
+    rknn_output rk_out{};
+    rk_out.index = 0;
+    rk_out.want_float = 0;  // 拿原生数据，自己转 float32
+    rk_out.is_prealloc = 0;
+    board::Check(rknn_outputs_get(ctx, 1, &rk_out, nullptr), "rknn_outputs_get");
+    const size_t elems = static_cast<size_t>(4 + nc) * na;
+    const cv::Mat f32 =
+        board::ToFloat32(rk_out.buf, elems, out_attr.type, out_attr.zp, out_attr.scale);
+    rknn_outputs_release(ctx, 1, &rk_out);
+    const auto t1 = Clock::now();
+
+    out.Push({f32, f.info, f.img});
+    rknn_perf_run perf_run{};
+    const double npu = rknn_query(ctx, RKNN_QUERY_PERF_RUN, &perf_run, sizeof(perf_run)) == 0
+                           ? perf_run.run_duration / 1000.0
+                           : 0.0;
+    std::lock_guard<std::mutex> lk(stats.m);
+    stats.infer += Ms(t0, t1);
+    stats.npu += npu;
+    ++stats.infer_n;
+  }
+  out.Close();
 }
 
 // imshow 不会缩放图像：窗口铺满屏幕后，画面仍按原始像素 1:1 画在左上角。
@@ -79,13 +210,14 @@ int main(int argc, char** argv) {
 
   const std::string model_path = argv[1];
   std::string cam = kDefaultCam;
-  bool int8 = false, display = true, drop = true;
+  bool int8 = false, display = true;
   double seconds = 0.0;
   std::string save_frame;
+  bool no_drop = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--int8")) int8 = true;
     else if (!std::strcmp(argv[i], "--no-display")) display = false;
-    else if (!std::strcmp(argv[i], "--no-drop")) drop = false;
+    else if (!std::strcmp(argv[i], "--no-drop")) no_drop = true;
     else if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--save-frame") && i + 1 < argc) save_frame = argv[++i];
     else cam = argv[i];
@@ -132,8 +264,6 @@ int main(int argc, char** argv) {
   std::printf("  输入 %s   输出 [1,%d,%d]\n", feed_fp16 ? "NHWC FLOAT16" : "NHWC UINT8", 4 + nc, na);
   std::printf("%s\n", kRule);
 
-  // 显式指定 CAP_V4L2：按索引打开会先撞一遍 GStreamer（v4l2src 分配缓冲
-  // 失败）才落到 V4L2；纯数字参数仍按节点索引打开
   cv::VideoCapture cap;
   if (cam.find_first_not_of("0123456789") == std::string::npos)
     cap.open(std::stoi(cam), cv::CAP_V4L2);
@@ -147,16 +277,27 @@ int main(int argc, char** argv) {
   cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
   cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
 
-  board::InputSink sink{ctx, nullptr, feed};
-
   if (display) {
     cv::namedWindow("yolo26", cv::WINDOW_NORMAL);
     cv::setWindowProperty("yolo26", cv::WND_PROP_FULLSCREEN, cv::WINDOW_FULLSCREEN);
   }
 
-  // 循环外分配，避免每帧 malloc
-  cv::Mat canvas(board::kImgsz, board::kImgsz, CV_8UC3);
-  cv::Mat frame, rgb, screen;
+  board::InputSink sink{ctx, nullptr, feed};
+
+  // 延迟优先：默认队列容量 2（满则丢最老帧）；--no-drop 用大队列逼近"每帧必处理"
+  const size_t queue_cap = no_drop ? 8 : 2;
+  Channel<cv::Mat> ch_raw(queue_cap);
+  Channel<BlobFrame> ch_blob(queue_cap);
+  Channel<InferFrame> ch_inf(queue_cap);
+  std::atomic<bool> stop{false};
+  StageStats stats;
+
+  std::thread t_capture(CaptureLoop, std::ref(cap), std::ref(ch_raw), std::ref(stop));
+  std::thread t_pre(PreprocessLoop, feed, std::ref(ch_raw), std::ref(ch_blob), std::ref(stats));
+  std::thread t_infer(InferLoop, std::ref(sink), ctx, std::cref(out_attr), na, nc,
+                      std::ref(ch_blob), std::ref(ch_inf), std::ref(stats));
+
+  cv::Mat screen;
   image_buffer_t draw_buf{};
   char text[160];
 
@@ -164,8 +305,7 @@ int main(int argc, char** argv) {
   bool first = true;
 
   int n_captured = 0, n_processed = 0;
-  double sum_pre = 0, sum_infer = 0, sum_post = 0, sum_show = 0;
-  double npu_ms_sum = 0;
+  double sum_post = 0, sum_show = 0;
 
   cv::Mat saved_frame;
   std::vector<Det> saved_dets;
@@ -175,74 +315,29 @@ int main(int argc, char** argv) {
   auto t_last = t_start;
   double fps_display = 0.0;
 
-  while (true) {
-    // 处理慢于采集时丢帧：实时链路里延迟优先于帧率，
-    // 一直拿最新的帧，而不是把延迟越积越长
-    if (drop) {
-      cap.grab();
-      ++n_captured;
-      if (n_captured % 3) continue;
-      if (!cap.retrieve(frame) || frame.empty()) continue;
-    } else {
-      cap >> frame;
-      ++n_captured;
-      if (frame.empty()) {
-        std::fprintf(stderr, "取帧失败\n");
-        break;
-      }
-    }
-
-    const auto t_pre0 = Clock::now();
-
-    // MIPI 摄像头物理竖装，转正后画框坐标才对得上
-    cv::rotate(frame, frame, cv::ROTATE_90_COUNTERCLOCKWISE);
-    const board::LetterboxInfo info = board::Letterbox(frame, canvas);
-    cv::cvtColor(canvas, rgb, cv::COLOR_BGR2RGB);  // RKNN 输入按 RGB 排布
-    cv::Mat blob = feed_fp16 ? board::ToFp16(rgb) : rgb;
-
-    const auto t_pre1 = Clock::now();
-
-    sink.Submit(blob);
-    board::Check(rknn_run(ctx, nullptr), "rknn_run");
-
-    rknn_output out{};
-    out.index = 0;
-    out.want_float = 0;  // 拿原生数据，自己转 float32
-    out.is_prealloc = 0;
-    board::Check(rknn_outputs_get(ctx, 1, &out, nullptr), "rknn_outputs_get");
-
-    const auto t_infer1 = Clock::now();
-
-    const size_t elems = static_cast<size_t>(4 + nc) * na;
-    const cv::Mat f32 = board::ToFloat32(out.buf, elems, out_attr.type, out_attr.zp, out_attr.scale);
+  // 主循环 = 流水线第四段：解码 -> 画框 -> 显示
+  InferFrame f;
+  while (ch_inf.Pop(f)) {
+    const auto t_post0 = Clock::now();
     const std::vector<Det> dets =
-        board::Decode(f32.ptr<float>(), na, quant_out, info, frame.rows, frame.cols);
-    rknn_outputs_release(ctx, 1, &out);
-
-    const auto t_post1 = Clock::now();
+        board::Decode(f.f32.ptr<float>(), na, quant_out, f.info, f.img.rows, f.img.cols);
 
     // 精度基准：留一帧原图给 PC 侧跑 PyTorch 基准，有检出就锁定该帧。
-    // 整段零检出也存第一帧——空结果本身需要证据：是场景里没目标还是
-    // 链路有问题，PC 基准对同一帧一跑便知。
-    // 必须在画框之前克隆：框和 FPS 文字是直接画在 frame 上的，画完之后
+    // 必须在画框之前克隆：框和 FPS 文字是直接画在 img 上的，画完之后
     // 这张图就不再等于喂给模型的输入，PC 基准要与板端同一条输入才可比。
     if (!save_frame.empty() && !saved) {
-      saved_frame = frame.clone();
+      saved_frame = f.img.clone();
       saved_dets = dets;
       saved = true;
     }
 
-    rknn_perf_run perf_run{};
-    if (rknn_query(ctx, RKNN_QUERY_PERF_RUN, &perf_run, sizeof(perf_run)) == 0)
-      npu_ms_sum += perf_run.run_duration / 1000.0;
-
     // 画框画在 BGR 的原图上：框坐标本来就是原图坐标系，与通道序无关
-    draw_buf.height = frame.rows;
-    draw_buf.width = frame.cols;
-    draw_buf.width_stride = frame.step[0];
-    draw_buf.virt_addr = frame.data;
+    draw_buf.height = f.img.rows;
+    draw_buf.width = f.img.cols;
+    draw_buf.width_stride = f.img.step[0];
+    draw_buf.virt_addr = f.img.data;
     draw_buf.format = IMAGE_FORMAT_RGB888;
-    draw_buf.size = static_cast<int>(frame.total() * frame.elemSize());
+    draw_buf.size = static_cast<int>(f.img.total() * f.img.elemSize());
 
     for (const auto& d : dets) {
       draw_rectangle(&draw_buf, d.x1, d.y1, d.x2 - d.x1, d.y2 - d.y1, COLOR_GREEN, 3);
@@ -260,9 +355,9 @@ int main(int argc, char** argv) {
 
     if (display) {
       if (disp.width > 0) {
-        FitToScreen(frame, screen, disp);
+        FitToScreen(f.img, screen, disp);
       } else {
-        screen = frame;
+        screen = f.img;
       }
       cv::imshow("yolo26", screen);
       const int key = cv::waitKey(1);
@@ -273,7 +368,7 @@ int main(int argc, char** argv) {
         const cv::Rect wr = cv::getWindowImageRect("yolo26");
         if (wr.width > 0 && wr.height > 0) {
           disp = cv::Size(wr.width, wr.height);
-          std::printf("相机画面 %dx%d  LCD 显示区 %dx%d\n", frame.cols, frame.rows, disp.width,
+          std::printf("相机画面 %dx%d  LCD 显示区 %dx%d\n", f.img.cols, f.img.rows, disp.width,
                       disp.height);
           first = false;
         }
@@ -281,10 +376,7 @@ int main(int argc, char** argv) {
     }
 
     const auto t_show1 = Clock::now();
-
-    sum_pre += Ms(t_pre0, t_pre1);
-    sum_infer += Ms(t_pre1, t_infer1);
-    sum_post += Ms(t_infer1, t_post1);
+    sum_post += Ms(t_post0, t_show0);
     sum_show += Ms(t_show0, t_show1);
     ++n_processed;
 
@@ -293,27 +385,47 @@ int main(int argc, char** argv) {
       break;
     }
   }
+  stop.store(true);
+  ch_raw.Close();
+  ch_blob.Close();
+  ch_inf.Close();
+  t_capture.join();
+  t_pre.join();
+  t_infer.join();
 
   const double total_s = std::chrono::duration<double>(Clock::now() - t_start).count();
+  n_captured = static_cast<int>(ch_raw.dropped()) + stats.pre_n;
   const double n = n_processed > 0 ? n_processed : 1;
-  const double avg_total = (sum_pre + sum_infer + sum_post + sum_show) / n;
+  double pre_ms = 0, infer_ms = 0, npu_ms = 0;
+  int pre_n = 0;
+  {
+    std::lock_guard<std::mutex> lk(stats.m);
+    pre_ms = stats.pre / std::max(1, stats.pre_n);
+    infer_ms = stats.infer / std::max(1, stats.infer_n);
+    npu_ms = stats.npu / std::max(1, stats.infer_n);
+    pre_n = stats.pre_n;
+  }
+  const double post_ms = sum_post / n;
+  const double show_ms = sum_show / n;
+  const double avg_total = pre_ms + infer_ms + post_ms + show_ms;
+  const size_t dropped_in_q = ch_raw.dropped() + ch_blob.dropped() + ch_inf.dropped();
 
   std::printf("\n%s\n", kRule);
-  std::printf("采集 %d 帧，处理 %d 帧，耗时 %.1f 秒\n", n_captured, n_processed, total_s);
-  std::printf("  处理帧率    %6.2f FPS   (系统能力，不含采集等待)\n",
+  std::printf("采集 %d 帧，处理 %d 帧，耗时 %.1f 秒（四段流水线，队列丢弃 %zu 帧）\n",
+              n_captured, n_processed, total_s, dropped_in_q);
+  std::printf("  处理帧率    %6.2f FPS   (吞吐 = 最慢段)\n",
               total_s > 0 ? n_processed / total_s : 0.0);
-  std::printf("  平均单帧    %6.2f ms\n", avg_total);
-  std::printf("    预处理     %6.2f ms   (旋转 + letterbox + 通道转换)\n", sum_pre / n);
-  std::printf("    推理       %6.2f ms   (喂入 + rknn_run + 取回输出)\n", sum_infer / n);
-  std::printf("    后处理     %6.2f ms   (解码 + NMS + 反 letterbox)\n", sum_post / n);
-  std::printf("    显示       %6.2f ms\n", sum_show / n);
-  std::printf("  NPU 算子    %6.2f ms   (rknn_query PERF_RUN)\n", npu_ms_sum / n);
+  std::printf("  单帧流水延迟 %6.2f ms = 四段之和\n", avg_total);
+  std::printf("    预处理     %6.2f ms   (%d 帧)\n", pre_ms, pre_n);
+  std::printf("    推理       %6.2f ms   (NPU 算子 %.2f ms)\n", infer_ms, npu_ms);
+  std::printf("    后处理     %6.2f ms\n", post_ms);
+  std::printf("    显示       %6.2f ms\n", show_ms);
 
-  if (!save_frame.empty()) {
+  if (!save_frame.empty() && saved) {
     cv::imwrite(save_frame, saved_frame);
     std::printf("  基准帧已存 %s  (%dx%d, %zu 个框)%s\n", save_frame.c_str(), saved_frame.cols,
                 saved_frame.rows, saved_dets.size(),
-                saved_dets.empty() ? "  ! 整段零检出，存的是第一帧，供 PC 侧排查" : "");
+                saved_dets.empty() ? "  ! 该帧零检出，供 PC 侧排查" : "");
   }
 
   board::ResultJson result;
@@ -332,12 +444,12 @@ int main(int argc, char** argv) {
   result.frames = n_processed;
   result.dropped = n_captured - n_processed;
   result.loops = n_processed;
-  result.npu_ms = npu_ms_sum / n;
+  result.npu_ms = npu_ms;
   result.wall_ms = avg_total;
   char seg[192];
   std::snprintf(seg, sizeof(seg),
-                "预处理 %.2f ms | 推理 %.2f ms | 后处理 %.2f ms | 显示 %.2f ms | 采集 %d 帧",
-                sum_pre / n, sum_infer / n, sum_post / n, sum_show / n, n_captured);
+                "流水线 预处理 %.2f ms | 推理 %.2f ms | 后处理 %.2f ms | 显示 %.2f ms | 采集 %d 帧 | 队列丢弃 %zu",
+                pre_ms, infer_ms, post_ms, show_ms, n_captured, dropped_in_q);
   result.perf_detail = seg;
   board::WriteResultJson("camera_out.json", result);
   std::printf("  -> camera_out.json\n");

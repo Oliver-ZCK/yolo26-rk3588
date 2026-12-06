@@ -22,7 +22,7 @@ INC=(-I"$SYSROOT/usr/include/rknn" -I"$SYSROOT/usr/include/opencv4" -Idemo/utils
 # rpath 指向板上的 /usr/lib，librknnrt.so 在那里
 # highgui 是摄像头实时显示用的（imshow / waitKey）
 LIBS=(-L"$SYSROOT/usr/lib" -lrknnrt -lopencv_core -lopencv_imgcodecs -lopencv_imgproc
-      -lopencv_videoio -lopencv_highgui -Wl,-rpath,/usr/lib)
+      -lopencv_videoio -lopencv_highgui -lpthread -Wl,-rpath,/usr/lib)
 
 # utils/ 是 rknn_model_zoo 的点阵字体与绘图实现（Apache-2.0），
 # 用来替代不可用的 cv::putText（buildroot OpenCV 未编 freetype）
