@@ -1,0 +1,14 @@
+{
+  "reference": "rknn",
+  "candidate": "board_int8_mmse",
+  "boxes": {
+    "ref_count": 5,
+    "cand_count": 5,
+    "missing": [],
+    "extra": [],
+    "max_coord_diff_px": 27.5,
+    "max_conf_diff": 0.0093,
+    "min_matched_iou": 0.786099
+  },
+  "passed": false
+}

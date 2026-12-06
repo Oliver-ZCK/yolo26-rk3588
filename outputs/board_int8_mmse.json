@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "stage": "board_int8_mmse",
+  "source": "yolo26n-rk3588-int8-mmse.rknn",
+  "image": "bus.jpg",
+  "imgsz": 640,
+  "conf": 0.25,
+  "iou": 0.45,
+  "letterbox": "square",
+  "inference_path": "one2many + NMS",
+  "env": {
+    "precision": "int8",
+    "runtime_api": "2.3.2 (429f97ae6b@2025-04-09T09:09:27)",
+    "npu_driver": "0.9.8",
+    "core_mask": "auto（未显式指定）",
+    "input": "[1,640,640,3] NHWC UINT8",
+    "output": "[1,84,8400]  80 类 x 8400 锚点",
+    "npu_ms": 20.873,
+    "wall_ms": 21.084,
+    "set_ms": 0.136,
+    "run_ms": 20.873,
+    "get_ms": 0.076,
+    "wall_min_ms": 21.033,
+    "wall_max_ms": 21.604,
+    "verified_on": "RK3588 NPU (librknnrt)",
+    "model_sha256": "991412225dd9b63cfd8623965bbbd3d6d7946d72f7ed4710173b1f9bb4b849ce",
+    "image_sha256": "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63"
+  },
+  "detections": [
+    {
+      "class_id": 5,
+      "class_name": "bus",
+      "confidence": 0.9123,
+      "xyxy": [
+        11.93,
+        250.65,
+        789.81,
+        751.95
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8643,
+      "xyxy": [
+        46.51,
+        406.23,
+        236.65,
+        907.53
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8403,
+      "xyxy": [
+        677.45,
+        406.23,
+        810.0,
+        907.53
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8403,
+      "xyxy": [
+        228.01,
+        388.94,
+        366.3,
+        855.67
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.5642,
+      "xyxy": [
+        0.0,
+        561.8,
+        59.47,
+        881.6
+      ]
+    }
+  ]
+}

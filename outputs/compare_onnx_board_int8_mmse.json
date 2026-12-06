@@ -1,0 +1,14 @@
+{
+  "reference": "onnx",
+  "candidate": "board_int8_mmse",
+  "boxes": {
+    "ref_count": 5,
+    "cand_count": 5,
+    "missing": [],
+    "extra": [],
+    "max_coord_diff_px": 27.43,
+    "max_conf_diff": 0.0095,
+    "min_matched_iou": 0.786553
+  },
+  "passed": false
+}

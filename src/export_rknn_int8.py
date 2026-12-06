@@ -139,6 +139,8 @@ def main() -> int:
     ap.add_argument("--cos-thresh", type=float, default=None,
                     help="自动混合量化：量化后余弦相似度低于该值的层保留浮点。"
                          "DFL 框解码对 int8 敏感，0.999 可把坐标误差拉回个位数 px")
+    ap.add_argument("--tag", default=None,
+                    help="输出后缀：模型/中间产物/报告全部写独立文件，缺省=部署版位置。算法对比实验必加")
     args = ap.parse_args()
 
     for p in (WEIGHTS, IMAGE, ONNX_PATH, DATASET_TXT):
@@ -151,6 +153,10 @@ def main() -> int:
 
     n_calib = len(DATASET_TXT.read_text().splitlines())
     print(f"标定集 {n_calib} 张  算法 {args.algorithm}")
+
+    suffix = f"-{args.tag}" if args.tag else ""
+    stage_name = STAGE + (f"_{args.tag}" if args.tag else "")
+    build_dir = BUILD_DIR if not args.tag else PROJECT_ROOT / "outputs" / f"rknn_int8_build_{args.tag}"
 
     model = YOLO(str(WEIGHTS))
     model.predict(source=str(IMAGE), imgsz=IMGSZ, conf=CONF, iou=IOU,
@@ -167,24 +173,25 @@ def main() -> int:
 
     rknn = RKNN(verbose=False)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    rknn_path = MODEL_DIR / f"{ONNX_PATH.stem}-{TARGET}-int8.rknn"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    rknn_path = MODEL_DIR / f"{ONNX_PATH.stem}-{TARGET}-int8{suffix}.rknn"
 
     # 框通道归一化是 int8 激活的专属需求（单 scale 步长 2.5px 的机制见 docstring）；
     # w8a16 激活步长 ~0.02px，整个问题不存在，无需改图
     if args.dtype == "w8a8":
-        onnx_norm = BUILD_DIR / f"{ONNX_PATH.stem}-int8norm.onnx"
+        onnx_norm = build_dir / f"{ONNX_PATH.stem}-int8norm.onnx"
         normalize_box_channels(ONNX_PATH, onnx_norm, IMGSZ)
         print(f"图改写 {onnx_norm.relative_to(PROJECT_ROOT)}（框通道 ÷ {IMGSZ}，保类别分数）")
     else:
         onnx_norm = ONNX_PATH
 
-    with contextlib.chdir(BUILD_DIR):
+    with contextlib.chdir(build_dir):
+        cfg = dict(target_platform=TARGET, quantized_dtype=args.dtype,
+                   quantized_algorithm=args.algorithm)
+        if args.cos_thresh is not None:
+            cfg["auto_hybrid_cos_thresh"] = args.cos_thresh
         checks = [
-            rknn.config(mean_values=[[0, 0, 0]], std_values=[[255, 255, 255]],
-                        target_platform=TARGET, quantized_dtype=args.dtype,
-                        quantized_algorithm=args.algorithm,
-                        auto_hybrid_cos_thresh=args.cos_thresh),
+            rknn.config(mean_values=[[0, 0, 0]], std_values=[[255, 255, 255]], **cfg),
             rknn.load_onnx(model=str(onnx_norm)),
             rknn.build(do_quantization=True, dataset=str(DATASET_TXT)),
             rknn.init_runtime(),
@@ -203,7 +210,7 @@ def main() -> int:
 
     from export_rknn import build_metadata as _fp16_meta  # 参考字段集，不直接复用
     del _fp16_meta
-    metadata_path = MODEL_DIR / "metadata.yaml"
+    metadata_path = MODEL_DIR / f"metadata{suffix}.yaml"
     YAML.save(str(metadata_path), build_metadata(model, opset, args.algorithm))
 
     print(f"\nRKNN INT8 {rknn_path.relative_to(PROJECT_ROOT)}  "
@@ -237,7 +244,7 @@ def main() -> int:
               f"最小匹配 IoU {fmt(box_report['min_matched_iou'], '.6f')}")
 
     json_path = write_stage(
-        STAGE,
+        stage_name,
         {
             "source": rknn_path.name,
             "source_sha256": sha256(rknn_path),
@@ -260,7 +267,7 @@ def main() -> int:
             "detections": cand,
         },
     )
-    _, img_path = stage_paths(STAGE)
+    _, img_path = stage_paths(stage_name)
     cv2.imwrite(str(img_path), draw(cand, im0, model.names))
     print(f"\nINT8 检测已写入 {json_path.relative_to(PROJECT_ROOT)}")
 
@@ -277,7 +284,7 @@ def main() -> int:
             and box_report["max_conf_diff"] <= TOL_CONF
         )
         all_passed &= passed
-        path = write_comparison(ref_stage, STAGE, {
+        path = write_comparison(ref_stage, stage_name, {
             "tensor": diff,
             "boxes": box_report,
             "tolerances": {"box_rel": TOL_BOX_REL, "cls": TOL_CLS,

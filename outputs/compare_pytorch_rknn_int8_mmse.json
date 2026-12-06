@@ -1,0 +1,34 @@
+{
+  "reference": "pytorch",
+  "candidate": "rknn_int8_mmse",
+  "tensor": {
+    "shape": [
+      84,
+      8400
+    ],
+    "max_abs_diff": 171.03048706054688,
+    "rmse": 1.398966670036316,
+    "box_max_abs_diff": 171.03048706054688,
+    "box_rmse": 6.410869121551514,
+    "box_rel_diff": 0.26723513603210447,
+    "cls_max_abs_diff": 0.6479970216751099,
+    "cls_rmse": 0.0009633443551138043
+  },
+  "boxes": {
+    "ref_count": 5,
+    "cand_count": 5,
+    "missing": [],
+    "extra": [],
+    "max_coord_diff_px": 19.5,
+    "max_conf_diff": 0.033,
+    "min_matched_iou": 0.89986
+  },
+  "tolerances": {
+    "box_rel": 0.06,
+    "cls": 0.02,
+    "px": 8.0,
+    "conf": 0.05,
+    "note": "粗估占位，待实测收紧"
+  },
+  "passed": false
+}

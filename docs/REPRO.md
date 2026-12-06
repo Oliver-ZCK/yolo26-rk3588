@@ -31,6 +31,7 @@ INT8 链路（先备标定集）：
 ```bash
 python3 src/prepare_calibration.py    # 下载 COCO val2017（优先 hf-mirror 源）并固定种子抽 256 张
 python3 src/export_rknn_int8.py       # 改图 + w8a8 标定 + 模拟器验证
+python3 src/export_rknn_int8.py --algorithm mmse --tag mmse   # 标定算法对比：产物独立落盘，不覆盖部署版
 ```
 
 mAP 标尺（GT 用官方 COCO 标注：`python3 src/prepare_calibration.py --annotations` 下载，

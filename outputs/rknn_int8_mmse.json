@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "stage": "rknn_int8_mmse",
+  "source": "yolo26n-rk3588-int8-mmse.rknn",
+  "source_sha256": "991412225dd9b63cfd8623965bbbd3d6d7946d72f7ed4710173b1f9bb4b849ce",
+  "image": "bus.jpg",
+  "image_sha256": "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63",
+  "imgsz": 640,
+  "conf": 0.25,
+  "iou": 0.45,
+  "letterbox": "square",
+  "inference_path": "one2many + NMS",
+  "env": {
+    "rknn_toolkit2": "2.3.2",
+    "target_platform": "rk3588",
+    "quantized_dtype": "w8a8",
+    "quantize_algorithm": "mmse",
+    "auto_hybrid_cos_thresh": null,
+    "calibration_images": 256,
+    "verified_on": "rknn-toolkit2 simulator"
+  },
+  "detections": [
+    {
+      "class_id": 5,
+      "class_name": "bus",
+      "confidence": 0.9123,
+      "xyxy": [
+        29.22,
+        216.08,
+        807.1,
+        751.95
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8643,
+      "xyxy": [
+        46.51,
+        406.23,
+        236.65,
+        907.53
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8403,
+      "xyxy": [
+        219.37,
+        406.23,
+        340.37,
+        872.95
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.8043,
+      "xyxy": [
+        668.81,
+        397.58,
+        810.0,
+        881.6
+      ]
+    },
+    {
+      "class_id": 0,
+      "class_name": "person",
+      "confidence": 0.5322,
+      "xyxy": [
+        0.0,
+        557.48,
+        63.79,
+        877.28
+      ]
+    }
+  ]
+}

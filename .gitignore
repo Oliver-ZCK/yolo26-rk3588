@@ -2,7 +2,7 @@
 board/build/
 
 # RKNN 转换的中间产物（check0/check2/check3 中间图、INT8 标定目录，30MB+）
-outputs/rknn*_build/
+outputs/rknn*_build*/
 
 # mAP 评估的 GT 缓存（5.6MB）：eval_map.py 从 val2017 的 YOLO 标签确定性重建
 outputs/map_gt.json

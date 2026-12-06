@@ -1,0 +1,33 @@
+{
+  "stage": "int8",
+  "model": "板端 board_mmse_full.json",
+  "protocol": {
+    "imgsz": 640,
+    "conf": 0.001,
+    "iou_nms": 0.45,
+    "max_det": 300,
+    "letterbox": "square",
+    "gt": "official",
+    "excluded_calib": 256,
+    "limit": null,
+    "subset_seed": null,
+    "cos_thresh": 0.999
+  },
+  "images": 4744,
+  "detections": 305561,
+  "model_size_mb": null,
+  "metrics": {
+    "AP": 0.28309,
+    "AP50": 0.51072,
+    "AP75": 0.27675,
+    "APs": 0.08073,
+    "APm": 0.28911,
+    "APl": 0.48941,
+    "AR1": 0.24798,
+    "AR10": 0.38061,
+    "AR100": 0.40391,
+    "ARs": 0.1637,
+    "ARm": 0.43634,
+    "ARl": 0.62767
+  }
+}
